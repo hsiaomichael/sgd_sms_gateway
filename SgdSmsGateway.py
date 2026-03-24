@@ -11,11 +11,15 @@ Diameter SGd server / simulator with:
 - AUTO encoding detection (GSM7 if fully representable in GSM 7-bit, else UCS2)
 - INI-driven configuration for identity, network, SGd defaults, and SMS behavior
 - TON.NPI.MSISDN address support for CLI/config address fields
+- User-Identifier/MSISDN AVP encoded as TBCD-string in international number format
+- SC-Address AVP encoded as TBCD digits only (no TON/NPI indicators)
+- Optional TP-SRR status report request bit for MO SMS-SUBMIT TPDU
 
 Notes:
 - This remains a simulator / interoperability helper, not a full SMSC.
 - Python 3.6 compatible.
 - Configuration is intentionally loaded from SgdSmsGateway.ini; configurable runtime defaults are not hardcoded in AppConfig.
+- Multipart GSM7 packing includes septet alignment fill bits after UDH.
 """
 import configparser
 import itertools
@@ -71,7 +75,6 @@ CONFIG_PATH = 'SgdSmsGateway.ini'
 
 class AppConfig(object):
     def __init__(self):
-        # identity
         self.server_origin_host = None
         self.server_origin_realm = None
         self.server_product_name = None
@@ -79,28 +82,24 @@ class AppConfig(object):
         self.firmware_revision = None
         self.supported_vendor_ids = []
 
-        # network
         self.bind_host = None
         self.diameter_port = None
         self.listen_backlog = None
         self.socket_timeout = None
         self.max_msg_len = None
 
-        # cli
         self.default_a_party = None
         self.default_b_party = None
         self.default_text = None
         self.default_encoding = None
         self.default_vp_rel_minutes = None
 
-        # sgd
         self.destination_realm = None
         self.sc_address = None
         self.user_name = None
         self.auth_session_state = None
         self.session_id_prefix = None
 
-        # sms
         self.enable_multipart = None
         self.truncate_if_multipart_disabled = None
         self.concat_ref_start = None
@@ -110,13 +109,13 @@ class AppConfig(object):
         self.concat_sms_ucs2_chars = None
         self.replace_unencodable_gsm7 = None
         self.allow_non_bmp_ucs2 = None
+        self.enable_status_report_request = None
 
 
 CONFIG = AppConfig()
 SERVER_START_TIME = int(time.time())
 ORIGIN_STATE_ID = SERVER_START_TIME
 
-# Atomic identifiers / refs
 _hbh_counter = itertools.count(int(time.time()) & 0xFFFFFFFF)
 _ete_counter = itertools.count((os.getpid() & 0xFFFF) << 16)
 _tp_mr_counter = itertools.count(0)
@@ -144,9 +143,6 @@ def next_session_seq():
     return next(_session_counter) & 0xFFFFFFFF
 
 
-# =========================
-# State
-# =========================
 connections = deque(maxlen=64)
 connections_lock = threading.Lock()
 peer_info = {}
@@ -155,9 +151,6 @@ counters = defaultdict(lambda: {'req': 0, 'ans': 0})
 counters_lock = threading.Lock()
 server_sock = None
 
-# =========================
-# GSM 7-bit character tables (TS 23.038 §6.2)
-# =========================
 GSM7_BASIC = {
     '@': 0x00, '£': 0x01, '$': 0x02, '¥': 0x03, 'è': 0x04, 'é': 0x05,
     'ù': 0x06, 'ì': 0x07, 'ò': 0x08, 'Ç': 0x09, '\n': 0x0A, 'Ø': 0x0B,
@@ -183,18 +176,7 @@ GSM7_BASIC = {
     'y': 0x79, 'z': 0x7A, 'ä': 0x7B, 'ö': 0x7C, 'ñ': 0x7D, 'ü': 0x7E,
     'à': 0x7F,
 }
-GSM7_EXT = {
-    '\f': 0x0A,
-    '^': 0x14,
-    '{': 0x28,
-    '}': 0x29,
-    '\\': 0x2F,
-    '[': 0x3C,
-    '~': 0x3D,
-    ']': 0x3E,
-    '|': 0x40,
-    '€': 0x65,
-}
+GSM7_EXT = {'\f': 0x0A, '^': 0x14, '{': 0x28, '}': 0x29, '\\': 0x2F, '[': 0x3C, '~': 0x3D, ']': 0x3E, '|': 0x40, '€': 0x65}
 GSM7_ESC = 0x1B
 GSM7_FALLBACK = 0x3F
 
@@ -211,9 +193,6 @@ RESULT_CODE_TABLE = {
 }
 
 
-# =========================
-# Configuration
-# =========================
 def require_section(cp, section, path):
     if not cp.has_section(section):
         print('[FATAL] Missing section [%s] in %s' % (section, path), file=sys.stderr)
@@ -260,11 +239,9 @@ def load_config(path=CONFIG_PATH):
     if not cp.read(path):
         print('[FATAL] Configuration file not found: %s' % path, file=sys.stderr)
         sys.exit(1)
-
     for sec in ('identity', 'network', 'cli', 'sgd', 'sms'):
         require_section(cp, sec, path)
 
-    # identity
     CONFIG.server_origin_host = require_str(cp, 'identity', 'SERVER_ORIGIN_HOST', path)
     CONFIG.server_origin_realm = require_str(cp, 'identity', 'SERVER_ORIGIN_REALM', path)
     CONFIG.server_product_name = require_str(cp, 'identity', 'SERVER_PRODUCT_NAME', path)
@@ -272,28 +249,24 @@ def load_config(path=CONFIG_PATH):
     CONFIG.firmware_revision = require_int(cp, 'identity', 'FIRMWARE_REVISION', path)
     CONFIG.supported_vendor_ids = require_csv_ints(cp, 'identity', 'SUPPORTED_VENDOR_IDS', path)
 
-    # network
     CONFIG.bind_host = require_str(cp, 'network', 'BIND_HOST', path)
     CONFIG.diameter_port = require_int(cp, 'network', 'DIAMETER_PORT', path)
     CONFIG.listen_backlog = require_int(cp, 'network', 'LISTEN_BACKLOG', path)
     CONFIG.socket_timeout = require_int(cp, 'network', 'SOCKET_TIMEOUT', path)
     CONFIG.max_msg_len = require_int(cp, 'network', 'MAX_MSG_LEN', path)
 
-    # cli
     CONFIG.default_a_party = require_str(cp, 'cli', 'DEFAULT_A_PARTY', path)
     CONFIG.default_b_party = require_str(cp, 'cli', 'DEFAULT_B_PARTY', path)
     CONFIG.default_text = require_str(cp, 'cli', 'DEFAULT_TEXT', path)
     CONFIG.default_encoding = require_str(cp, 'cli', 'DEFAULT_ENCODING', path).upper()
     CONFIG.default_vp_rel_minutes = require_int(cp, 'cli', 'DEFAULT_VP_REL_MINUTES', path)
 
-    # sgd
     CONFIG.destination_realm = require_str(cp, 'sgd', 'DESTINATION_REALM', path)
     CONFIG.sc_address = require_str(cp, 'sgd', 'SC_ADDRESS', path)
     CONFIG.user_name = require_str(cp, 'sgd', 'USER_NAME', path)
     CONFIG.auth_session_state = require_int(cp, 'sgd', 'AUTH_SESSION_STATE', path)
     CONFIG.session_id_prefix = require_str(cp, 'sgd', 'SESSION_ID_PREFIX', path)
 
-    # sms
     CONFIG.enable_multipart = require_bool(cp, 'sms', 'ENABLE_MULTIPART', path)
     CONFIG.truncate_if_multipart_disabled = require_bool(cp, 'sms', 'TRUNCATE_IF_MULTIPART_DISABLED', path)
     CONFIG.concat_ref_start = require_int(cp, 'sms', 'CONCAT_REF_START', path)
@@ -303,6 +276,7 @@ def load_config(path=CONFIG_PATH):
     CONFIG.concat_sms_ucs2_chars = require_int(cp, 'sms', 'CONCAT_SMS_UCS2_CHARS', path)
     CONFIG.replace_unencodable_gsm7 = require_bool(cp, 'sms', 'REPLACE_UNENCODABLE_GSM7', path)
     CONFIG.allow_non_bmp_ucs2 = require_bool(cp, 'sms', 'ALLOW_NON_BMP_UCS2', path)
+    CONFIG.enable_status_report_request = require_bool(cp, 'sms', 'ENABLE_STATUS_REPORT_REQUEST', path)
 
     if CONFIG.default_encoding not in ('AUTO', 'GSM7', 'UCS2'):
         print('[FATAL] [cli] DEFAULT_ENCODING must be AUTO, GSM7 or UCS2.', file=sys.stderr)
@@ -312,14 +286,14 @@ def load_config(path=CONFIG_PATH):
         parse_address_spec(CONFIG.default_a_party)
         parse_address_spec(CONFIG.default_b_party)
         parse_address_spec(CONFIG.sc_address)
+        # Validate formats that have stricter requirements when encoded in AVPs
+        build_msisdn_tbcd(CONFIG.default_a_party)
+        build_tbcd_digits(CONFIG.sc_address)
     except ValueError as e:
         print('[FATAL] Invalid TON.NPI.MSISDN/MSISDN configuration: %s' % e, file=sys.stderr)
         sys.exit(1)
 
 
-# =========================
-# Utilities
-# =========================
 def rc_to_text(code):
     if code is None:
         return 'None'
@@ -369,9 +343,6 @@ def validate_text_for_encoding(text, encoding):
     return resolved
 
 
-# =========================
-# Address / TBCD
-# =========================
 def infer_ton_npi_from_number(number_str):
     raw = (number_str or '').strip()
     if raw.startswith('+') or raw.startswith('00'):
@@ -384,35 +355,28 @@ def infer_ton_npi_from_number(number_str):
 
 
 def parse_address_spec(value):
-    """
-    Accept either:
-      - TON.NPI.MSISDN  (example: 1.1.817085074239 or 0.1.07083029251)
-      - legacy raw MSISDN (example: +817085074239 or 07083029251)
-    """
     raw = (value or '').strip()
     if not raw:
         raise ValueError('Address is empty')
-
     m = re.match(r'^(\d+)\.(\d+)\.(.+)$', raw)
     if m:
         ton = int(m.group(1))
         npi = int(m.group(2))
         msisdn_raw = m.group(3).strip()
+        explicit_ton_npi = True
     else:
         ton, npi = infer_ton_npi_from_number(raw)
         msisdn_raw = raw
-
+        explicit_ton_npi = False
     if ton < 0 or ton > 7:
         raise ValueError('TON must be in range 0..7: %r' % raw)
     if npi < 0 or npi > 15:
         raise ValueError('NPI must be in range 0..15: %r' % raw)
-
     digits = only_digits(msisdn_raw)
     if not digits:
         raise ValueError('MSISDN has no digits: %r' % raw)
-
     toa = 0x80 | ((ton & 0x07) << 4) | (npi & 0x0F)
-    return {'input': raw, 'digits': digits, 'ton': ton, 'npi': npi, 'toa': toa}
+    return {'input': raw, 'digits': digits, 'ton': ton, 'npi': npi, 'toa': toa, 'explicit_ton_npi': explicit_ton_npi, 'raw_number': msisdn_raw}
 
 
 def bcd_pack_phone_number(num_digits):
@@ -429,16 +393,33 @@ def bcd_pack_phone_number(num_digits):
     return bytes(out)
 
 
-def build_isdn_address_string(number_str):
+def build_msisdn_tbcd(number_str):
+    """
+    AVP 701 / MSISDN must be a TBCD-string in international number format.
+    No length byte, no TOA byte.
+    """
     addr = parse_address_spec(number_str)
-    bcd = bcd_pack_phone_number(addr['digits'])
-    length = 1 + len(bcd)
-    return bytes([length, addr['toa']]) + bcd
+    raw = addr['input']
+    raw_num = addr['raw_number']
+    if addr['explicit_ton_npi']:
+        if addr['ton'] != 1:
+            raise ValueError('MSISDN AVP requires international number format (TON=1) when TON.NPI.MSISDN is used: %r' % raw)
+    else:
+        if raw_num.startswith('0') and not raw_num.startswith('00') and not raw.startswith('+'):
+            raise ValueError('MSISDN AVP requires international number format (E.164/TBCD), not national format: %r' % raw)
+    digits = addr['digits']
+    if raw.startswith('+'):
+        digits = only_digits(raw[1:])
+    elif raw_num.startswith('00'):
+        digits = raw_num[2:]
+    return bcd_pack_phone_number(digits)
 
 
-# =========================
-# AVP builders
-# =========================
+def build_tbcd_digits(number_str):
+    addr = parse_address_spec(number_str)
+    return bcd_pack_phone_number(addr['digits'])
+
+
 def build_avp(code, flags, data, vendor_id=None):
     if vendor_id is not None:
         flags |= 0x80
@@ -480,9 +461,6 @@ def avp_host_ip_address(ip_str):
     return build_avp(AVP_HOST_IP_ADDRESS, 0x40, data)
 
 
-# =========================
-# Parser helpers
-# =========================
 def parse_avps(body):
     i = 0
     L = len(body)
@@ -502,14 +480,7 @@ def parse_avps(body):
             break
         data = body[j:j + data_len]
         pad = (4 - (length % 4)) % 4
-        yield {
-            'code': code,
-            'flags': flags,
-            'length': length,
-            'vendor_id': vendor,
-            'data': data,
-            'total_with_pad': length + pad,
-        }
+        yield {'code': code, 'flags': flags, 'length': length, 'vendor_id': vendor, 'data': data, 'total_with_pad': length + pad}
         i += length + pad
 
 
@@ -558,10 +529,10 @@ def tpdu_human_readable(tpdu):
         fo = tpdu[0]
         mti = fo & 0x03
         udhi = bool(fo & 0x40)
+        srr = bool(fo & 0x20)
         vpf = (fo >> 3) & 0x03
         mti_name = {1: 'SMS-SUBMIT', 0: 'SMS-DELIVER'}.get(mti, 'MTI=%d' % mti)
         vpf_name = {0: 'not present', 1: 'reserved', 2: 'relative', 3: 'absolute'}.get(vpf, str(vpf))
-
         pos = 1
         mr = tpdu[pos]
         pos += 1
@@ -576,7 +547,6 @@ def tpdu_human_readable(tpdu):
         pos += 1
         dcs = tpdu[pos]
         pos += 1
-
         vp_text = 'n/a'
         if vpf == 2 and pos < len(tpdu):
             vp = tpdu[pos]
@@ -585,13 +555,11 @@ def tpdu_human_readable(tpdu):
         elif vpf == 3 and pos + 6 <= len(tpdu):
             pos += 6
             vp_text = 'absolute'
-
         udl = tpdu[pos] if pos < len(tpdu) else 0
         pos += 1
         ud = tpdu[pos:]
         digits = bcd_unpack_addr(da_bcd)
         ton_name, npi_name = decode_toa(toa)
-
         concat_info = ''
         if udhi:
             parsed = parse_concat_udh(ud)
@@ -600,49 +568,26 @@ def tpdu_human_readable(tpdu):
                 concat_info = ',Concat(ref=%d,part=%d/%d)' % (ref, seq, total)
             else:
                 concat_info = ',UDHI'
-
         if dcs == 0x00:
             dcs_info = 'GSM7,UDL=%dseptets' % udl
         elif dcs == 0x08:
             dcs_info = 'UCS2,UDL=%dB' % udl
         else:
             dcs_info = 'DCS=0x%02X,UDL=%d' % (dcs, udl)
-
-        return 'TPDU[%s,VPF=%s,MR=%d,DA=%s,TOA=0x%02X(%s,%s),PID=%d,%s,VP=%s%s]' % (
-            mti_name, vpf_name, mr, digits, toa, ton_name, npi_name, pid, dcs_info, vp_text, concat_info
-        )
+        return 'TPDU[%s,VPF=%s,SRR=%s,MR=%d,DA=%s,TOA=0x%02X(%s,%s),PID=%d,%s,VP=%s%s]' % (mti_name, vpf_name, str(srr), mr, digits, toa, ton_name, npi_name, pid, dcs_info, vp_text, concat_info)
     except Exception:
         return 'TPDU:<parse error>'
 
 
-# =========================
-# Diameter message helpers
-# =========================
 def build_diameter_message(cmd_code, flags, app_id, hop_by_hop, end_to_end, avps):
     body = b''.join(avps)
     length = 20 + len(body)
-    header = (
-        bytes([DIAMETER_VERSION]) +
-        u24(length) +
-        bytes([flags]) +
-        u24(cmd_code) +
-        struct.pack('!I', app_id) +
-        struct.pack('!I', hop_by_hop) +
-        struct.pack('!I', end_to_end)
-    )
+    header = bytes([DIAMETER_VERSION]) + u24(length) + bytes([flags]) + u24(cmd_code) + struct.pack('!I', app_id) + struct.pack('!I', hop_by_hop) + struct.pack('!I', end_to_end)
     return header + body
 
 
 def parse_diameter_header(hdr):
-    return (
-        hdr[0],
-        int.from_bytes(hdr[1:4], 'big'),
-        hdr[4],
-        int.from_bytes(hdr[5:8], 'big'),
-        struct.unpack('!I', hdr[8:12])[0],
-        struct.unpack('!I', hdr[12:16])[0],
-        struct.unpack('!I', hdr[16:20])[0],
-    )
+    return hdr[0], int.from_bytes(hdr[1:4], 'big'), hdr[4], int.from_bytes(hdr[5:8], 'big'), struct.unpack('!I', hdr[8:12])[0], struct.unpack('!I', hdr[12:16])[0], struct.unpack('!I', hdr[16:20])[0]
 
 
 def extract_requested_apps(avps):
@@ -659,9 +604,6 @@ def extract_requested_apps(avps):
     return {'auth_app_ids': auth, 'vsai': inner_blobs}
 
 
-# =========================
-# SMS encoding + segmentation
-# =========================
 def gsm7_char_cost(ch):
     return 2 if ch in GSM7_EXT else 1
 
@@ -723,6 +665,9 @@ def pack_gsm7_with_udh(udh, septets):
     for b in udh:
         for i in range(8):
             bits.append((b >> i) & 1)
+    fill_bits = (-len(bits)) % 7
+    if fill_bits:
+        bits.extend([0] * fill_bits)
     for s in septets:
         for i in range(7):
             bits.append((s >> i) & 1)
@@ -745,7 +690,6 @@ def split_text_gsm7(text, multipart):
     single = CONFIG.single_sms_gsm7_septets
     concat = CONFIG.concat_sms_gsm7_septets
     total = gsm7_septet_count(text)
-
     if total <= single:
         return [text]
     if not multipart:
@@ -753,7 +697,6 @@ def split_text_gsm7(text, multipart):
             print("[SMS] Warning: GSM7 text is %d septets; multipart disabled, truncating to %d septets." % (total, single))
             return [truncate_text_gsm7(text, single)]
         raise ValueError("GSM7 text is %d septets and multipart is disabled." % total)
-
     parts = []
     rest = text
     while rest:
@@ -788,7 +731,6 @@ def split_text_ucs2(text, multipart):
     single = CONFIG.single_sms_ucs2_chars
     concat = CONFIG.concat_sms_ucs2_chars
     total = ucs2_unit_length(text)
-
     if total <= single:
         return [text]
     if not multipart:
@@ -804,7 +746,6 @@ def split_text_ucs2(text, multipart):
                 used += need
             return [''.join(out)]
         raise ValueError("UCS2 text is %d code unit(s) and multipart is disabled." % total)
-
     parts = []
     current = []
     used = 0
@@ -836,20 +777,17 @@ def calc_relative_vp(vp_rel_minutes):
     return max(0, min(143, vp_rel_minutes // 5 - 1)) & 0xFF
 
 
-def build_tpdu_submit(dest_addr_text, text, encoding='AUTO', vp_rel_minutes=15, udh=None, tp_mr=None):
+def build_tpdu_submit(dest_addr_text, text, encoding='AUTO', vp_rel_minutes=15, udh=None, tp_mr=None, request_status_report=False):
     encoding = validate_text_for_encoding(text, encoding)
-    fo = 0x11 | (0x40 if udh else 0x00)
+    fo = 0x11 | (0x40 if udh else 0x00) | (0x20 if request_status_report else 0x00)
     mr = next_tp_mr() if tp_mr is None else (tp_mr & 0xFF)
-
     dest_addr = parse_address_spec(dest_addr_text)
     toa = dest_addr['toa']
     da_digits = dest_addr['digits']
     da_len = len(da_digits)
     da_bcd = bcd_pack_phone_number(da_digits)
-
     pid = 0x00
     vp = calc_relative_vp(vp_rel_minutes)
-
     if encoding == 'GSM7':
         dcs = 0x00
         septets = text_to_gsm7_septets(text)
@@ -866,11 +804,10 @@ def build_tpdu_submit(dest_addr_text, text, encoding='AUTO', vp_rel_minutes=15, 
         udl = len(ud)
     else:
         raise ValueError('Unsupported encoding: %s' % encoding)
-
     return bytes([fo, mr, da_len, toa]) + da_bcd + bytes([pid, dcs, vp, udl]) + ud
 
 
-def build_segments(dest_addr, text, encoding, vp_rel_minutes):
+def build_segments(dest_addr, text, encoding, vp_rel_minutes, request_status_report=False):
     encoding = validate_text_for_encoding(text, encoding)
     if encoding == 'GSM7':
         parts = split_text_gsm7(text, CONFIG.enable_multipart)
@@ -878,22 +815,13 @@ def build_segments(dest_addr, text, encoding, vp_rel_minutes):
         parts = split_text_ucs2(text, CONFIG.enable_multipart)
     else:
         raise ValueError('Unsupported encoding: %s' % encoding)
-
     total = len(parts)
     concat_ref = next_concat_ref() if total > 1 else None
     out = []
     for idx, part_text in enumerate(parts, 1):
         udh = build_concat_udh(concat_ref, total, idx) if total > 1 else None
-        tpdu = build_tpdu_submit(dest_addr, part_text, encoding=encoding, vp_rel_minutes=vp_rel_minutes, udh=udh)
-        out.append({
-            'part_no': idx,
-            'total_parts': total,
-            'encoding': encoding,
-            'text': part_text,
-            'udh': udh,
-            'concat_ref': concat_ref,
-            'tpdu': tpdu,
-        })
+        tpdu = build_tpdu_submit(dest_addr, part_text, encoding=encoding, vp_rel_minutes=vp_rel_minutes, udh=udh, request_status_report=request_status_report)
+        out.append({'part_no': idx, 'total_parts': total, 'encoding': encoding, 'text': part_text, 'udh': udh, 'concat_ref': concat_ref, 'tpdu': tpdu})
     return out
 
 
@@ -905,7 +833,6 @@ def sms_length_summary(text, encoding='AUTO'):
             return '%d/%d septets, 1 part' % (n, CONFIG.single_sms_gsm7_septets)
         parts = split_text_gsm7(text, CONFIG.enable_multipart)
         return '%d septets, %d part(s), %d septets/part when concatenated' % (n, len(parts), CONFIG.concat_sms_gsm7_septets)
-
     n = ucs2_unit_length(text)
     if n <= CONFIG.single_sms_ucs2_chars:
         return '%d/%d code unit(s), 1 part' % (n, CONFIG.single_sms_ucs2_chars)
@@ -913,9 +840,6 @@ def sms_length_summary(text, encoding='AUTO'):
     return '%d code unit(s), %d part(s), %d code unit(s)/part when concatenated' % (n, len(parts), CONFIG.concat_sms_ucs2_chars)
 
 
-# =========================
-# Counters
-# =========================
 def inc_counter(cmd, kind):
     with counters_lock:
         counters[cmd][kind] += 1
@@ -926,9 +850,6 @@ def get_counters_snapshot():
         return dict((k, dict(v)) for k, v in counters.items())
 
 
-# =========================
-# SGd OFR sender
-# =========================
 def make_session_id(part_no, total_parts):
     ts = int(time.time() * 1000)
     seq = next_session_seq()
@@ -942,28 +863,19 @@ def ofr(dest_addr=None, source_addr=None, text=None, conn=None, hop_by_hop=None,
     if conn is None:
         print('[CLI] No active connection to send OFR')
         return
-
     dest_addr = dest_addr or CONFIG.default_b_party
     source_addr = source_addr or CONFIG.default_a_party
     text = text if text is not None else CONFIG.default_text
     encoding = (encoding or CONFIG.default_encoding or 'AUTO').upper()
     encoding = validate_text_for_encoding(text, encoding)
     vp_rel_minutes = CONFIG.default_vp_rel_minutes if vp_rel_minutes is None else vp_rel_minutes
-
-    segments = build_segments(dest_addr, text, encoding, vp_rel_minutes)
-    msisdn_ias = build_isdn_address_string(source_addr)
-    sc_ias = build_isdn_address_string(CONFIG.sc_address)
-    vsai = avp_grouped_base(AVP_VENDOR_SPECIFIC_APP_ID, [
-        avp_int32(AVP_VENDOR_ID, VENDOR_3GPP),
-        avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD),
-    ])
-
+    segments = build_segments(dest_addr, text, encoding, vp_rel_minutes, request_status_report=CONFIG.enable_status_report_request)
+    msisdn_tbcd = build_msisdn_tbcd(source_addr)
+    sc_tbcd = build_tbcd_digits(CONFIG.sc_address)
+    vsai = avp_grouped_base(AVP_VENDOR_SPECIFIC_APP_ID, [avp_int32(AVP_VENDOR_ID, VENDOR_3GPP), avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD)])
     for seg in segments:
         session_id = make_session_id(seg['part_no'], seg['total_parts'])
-        user_identifier = avp_grouped_vendor(AVP_USER_IDENTIFIER, VENDOR_3GPP, [
-            build_avp(AVP_MSISDN, 0xC0, msisdn_ias, vendor_id=VENDOR_3GPP),
-            avp_utf8(AVP_USER_NAME, CONFIG.user_name),
-        ])
+        user_identifier = avp_grouped_vendor(AVP_USER_IDENTIFIER, VENDOR_3GPP, [build_avp(AVP_MSISDN, 0xC0, msisdn_tbcd, vendor_id=VENDOR_3GPP), avp_utf8(AVP_USER_NAME, CONFIG.user_name)])
         avps = [
             avp_utf8(AVP_SESSION_ID, session_id),
             vsai,
@@ -971,7 +883,7 @@ def ofr(dest_addr=None, source_addr=None, text=None, conn=None, hop_by_hop=None,
             avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host),
             avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm),
             avp_utf8(AVP_DESTINATION_REALM, CONFIG.destination_realm),
-            build_avp(AVP_SC_ADDRESS, 0xC0, sc_ias, vendor_id=VENDOR_3GPP),
+            build_avp(AVP_SC_ADDRESS, 0xC0, sc_tbcd, vendor_id=VENDOR_3GPP),
             user_identifier,
             build_avp(AVP_SM_RP_UI, 0xC0, seg['tpdu'], vendor_id=VENDOR_3GPP),
         ]
@@ -979,19 +891,14 @@ def ofr(dest_addr=None, source_addr=None, text=None, conn=None, hop_by_hop=None,
         ete = next_ete() if end_to_end is None else end_to_end
         conn.sendall(build_diameter_message(CMD_OFR, FLAG_REQUEST, APPID_SGD, hbh, ete, avps))
         inc_counter('OFR', 'req')
-
         extra = ''
         if seg['total_parts'] > 1:
-            extra = ' Part=%d/%d Ref=%d' % (seg['part_no'], seg['total_parts'], seg['concat_ref'])
-        print("S>> OFR app=%d flags=0x80 SID=%s OH=%s OR=%s DR=%s Encoding=%s%s %s Text=%r" % (
-            APPID_SGD, session_id, CONFIG.server_origin_host, CONFIG.server_origin_realm,
-            CONFIG.destination_realm, encoding, extra, tpdu_human_readable(seg['tpdu']), seg['text']
-        ))
+            extra += ' Part=%d/%d Ref=%d' % (seg['part_no'], seg['total_parts'], seg['concat_ref'])
+        if CONFIG.enable_status_report_request:
+            extra += ' TP-SRR=1'
+        print("S>> OFR app=%d flags=0x80 SID=%s OH=%s OR=%s DR=%s Encoding=%s%s %s Text=%r" % (APPID_SGD, session_id, CONFIG.server_origin_host, CONFIG.server_origin_realm, CONFIG.destination_realm, encoding, extra, tpdu_human_readable(seg['tpdu']), seg['text']))
 
 
-# =========================
-# Responders
-# =========================
 def send_cea(conn, hbh, ete, cer_avps, session_id=''):
     req = extract_requested_apps(cer_avps)
     local_ip = conn.getsockname()[0]
@@ -1002,50 +909,20 @@ def send_cea(conn, hbh, ete, cer_avps, session_id=''):
             oh = a['data'].decode('utf-8', 'ignore')
         elif a['code'] == AVP_ORIGIN_REALM:
             orl = a['data'].decode('utf-8', 'ignore')
-
     with peer_info_lock:
-        peer_info[id(conn)] = {
-            'origin_host': oh,
-            'origin_realm': orl,
-            'requested_auth_apps': sorted(req['auth_app_ids']),
-            'requested_sgd': APPID_SGD in req['auth_app_ids'],
-        }
-
-    avps = [
-        avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host),
-        avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm),
-        avp_host_ip_address(local_ip),
-        avp_int32(AVP_VENDOR_ID, CONFIG.server_vendor_id),
-        avp_utf8(AVP_PRODUCT_NAME, CONFIG.server_product_name),
-        avp_int32(AVP_ORIGIN_STATE_ID, ORIGIN_STATE_ID),
-    ]
+        peer_info[id(conn)] = {'origin_host': oh, 'origin_realm': orl, 'requested_auth_apps': sorted(req['auth_app_ids']), 'requested_sgd': APPID_SGD in req['auth_app_ids']}
+    avps = [avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host), avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm), avp_host_ip_address(local_ip), avp_int32(AVP_VENDOR_ID, CONFIG.server_vendor_id), avp_utf8(AVP_PRODUCT_NAME, CONFIG.server_product_name), avp_int32(AVP_ORIGIN_STATE_ID, ORIGIN_STATE_ID)]
     for v in CONFIG.supported_vendor_ids:
         avps.append(avp_int32(AVP_SUPPORTED_VENDOR_ID, v))
-    avps.extend([
-        avp_int32(AVP_FIRMWARE_REVISION, CONFIG.firmware_revision),
-        avp_int32(AVP_INBAND_SECURITY_ID, 0),
-        avp_int32(AVP_RESULT_CODE, 2001),
-        avp_grouped_base(AVP_VENDOR_SPECIFIC_APP_ID, [
-            avp_int32(AVP_VENDOR_ID, VENDOR_3GPP),
-            avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD),
-        ]),
-        avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD),
-    ])
-
+    avps.extend([avp_int32(AVP_FIRMWARE_REVISION, CONFIG.firmware_revision), avp_int32(AVP_INBAND_SECURITY_ID, 0), avp_int32(AVP_RESULT_CODE, 2001), avp_grouped_base(AVP_VENDOR_SPECIFIC_APP_ID, [avp_int32(AVP_VENDOR_ID, VENDOR_3GPP), avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD)]), avp_int32(AVP_AUTH_APPLICATION_ID, APPID_SGD)])
     conn.sendall(build_diameter_message(CMD_CER, FLAG_ANSWER, APPID_BASE, hbh, ete, avps))
     inc_counter('CER', 'ans')
     sid_part = ('SID=%s ' % session_id) if session_id else ''
-    print("S>> CEA(2001) app=0 flags=0x00 %sRC=2001(DIAMETER_SUCCESS) OH=%s OR=%s Supported-Auth-App-Id=%d" % (
-        sid_part, CONFIG.server_origin_host, CONFIG.server_origin_realm, APPID_SGD
-    ))
+    print("S>> CEA(2001) app=0 flags=0x00 %sRC=2001(DIAMETER_SUCCESS) OH=%s OR=%s Supported-Auth-App-Id=%d" % (sid_part, CONFIG.server_origin_host, CONFIG.server_origin_realm, APPID_SGD))
 
 
 def send_dwa(conn, hbh, ete, session_id=''):
-    avps = [
-        avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host),
-        avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm),
-        avp_int32(AVP_RESULT_CODE, 2001),
-    ]
+    avps = [avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host), avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm), avp_int32(AVP_RESULT_CODE, 2001)]
     conn.sendall(build_diameter_message(CMD_DWR, FLAG_ANSWER, APPID_BASE, hbh, ete, avps))
     inc_counter('DWR', 'ans')
 
@@ -1054,11 +931,7 @@ def send_ofa(conn, hbh, ete, session_id=''):
     avps = []
     if session_id:
         avps.append(avp_utf8(AVP_SESSION_ID, session_id))
-    avps.extend([
-        avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host),
-        avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm),
-        avp_int32(AVP_RESULT_CODE, 2001),
-    ])
+    avps.extend([avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host), avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm), avp_int32(AVP_RESULT_CODE, 2001)])
     conn.sendall(build_diameter_message(CMD_OFR, FLAG_ANSWER, APPID_SGD, hbh, ete, avps))
     inc_counter('OFR', 'ans')
     sid_part = ('SID=%s ' % session_id) if session_id else ''
@@ -1069,20 +942,13 @@ def send_tfa(conn, hbh, ete, session_id=''):
     avps = []
     if session_id:
         avps.append(avp_utf8(AVP_SESSION_ID, session_id))
-    avps.extend([
-        avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host),
-        avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm),
-        avp_int32(AVP_RESULT_CODE, 2001),
-    ])
+    avps.extend([avp_utf8(AVP_ORIGIN_HOST, CONFIG.server_origin_host), avp_utf8(AVP_ORIGIN_REALM, CONFIG.server_origin_realm), avp_int32(AVP_RESULT_CODE, 2001)])
     conn.sendall(build_diameter_message(CMD_TFR, FLAG_ANSWER, APPID_SGD, hbh, ete, avps))
     inc_counter('TFR', 'ans')
     sid_part = ('SID=%s ' % session_id) if session_id else ''
     print("S>> TFA(2001) app=%d flags=0x00 %sRC=2001(DIAMETER_SUCCESS)" % (APPID_SGD, sid_part))
 
 
-# =========================
-# Connection handler
-# =========================
 def handle_client(conn, addr):
     conn.settimeout(CONFIG.socket_timeout)
     with connections_lock:
@@ -1097,18 +963,15 @@ def handle_client(conn, addr):
             if length < 20 or length > CONFIG.max_msg_len:
                 print('[WARN] Invalid message length %d from %r, closing.' % (length, addr))
                 break
-
             body = recv_all(conn, length - 20) if length > 20 else b''
             avps = list(parse_avps(body))
             name = cmd_name(cmd)
             inc_counter(name, 'req' if (flags & FLAG_REQUEST) else 'ans')
-
             session_id = ''
             for a in avps:
                 if a['code'] == AVP_SESSION_ID:
                     session_id = a['data'].decode('utf-8', 'ignore')
                     break
-
             kv = []
             if session_id:
                 kv.append('SID=' + session_id)
@@ -1123,10 +986,8 @@ def handle_client(conn, addr):
                     kv.append('RC=' + rc_to_text(_as_u32(a['data'])))
                 elif a['code'] == AVP_SM_RP_UI and a['vendor_id'] == VENDOR_3GPP and (flags & FLAG_REQUEST):
                     kv.append(tpdu_human_readable(a['data']))
-
             if cmd != CMD_DWR:
                 print("R<< %s app=%d flags=0x%02x hbh=%d ete=%d %s" % (name, app, flags, hbh, ete, ' '.join(kv)))
-
             if flags & FLAG_REQUEST:
                 if cmd == CMD_CER:
                     send_cea(conn, hbh, ete, avps, session_id)
@@ -1157,14 +1018,10 @@ def handle_client(conn, addr):
             peer_info.pop(id(conn), None)
 
 
-# =========================
-# Server loop + CLI
-# =========================
 def server_loop(host=None, port=None):
     global server_sock
     host = host or CONFIG.bind_host
     port = CONFIG.diameter_port if port is None else port
-
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_sock.bind((host, port))
@@ -1182,22 +1039,14 @@ def list_connections():
             return
         for idx, (c, a) in enumerate(connections):
             try:
-                lp = c.getsockname()
-                rp = c.getpeername()
+                lp = c.getsockname(); rp = c.getpeername()
             except Exception:
-                lp = ('?', '?')
-                rp = a
-
+                lp = ('?', '?'); rp = a
             with peer_info_lock:
                 peer = peer_info.get(id(c), {})
-
             peer_desc = ''
             if peer:
-                peer_desc = ' peer_oh=%r peer_or=%r req_apps=%r' % (
-                    peer.get('origin_host', ''),
-                    peer.get('origin_realm', ''),
-                    peer.get('requested_auth_apps', []),
-                )
+                peer_desc = ' peer_oh=%r peer_or=%r req_apps=%r' % (peer.get('origin_host', ''), peer.get('origin_realm', ''), peer.get('requested_auth_apps', []))
             print(' [%d] local=%r peer=%s:%s%s' % (idx, lp, rp[0], rp[1], peer_desc))
 
 
@@ -1219,6 +1068,9 @@ def print_rc_reference():
 def show_sms_info():
     print('[SMS config / encoding info]')
     print(' Address input format : TON.NPI.MSISDN (legacy raw MSISDN also accepted)')
+    print(' User-Identifier/MSISDN AVP : TBCD-string in international number format')
+    print(' SC-Address AVP : TBCD digits only (no NOA/NPI indicators)')
+    print(' Status report request (TP-SRR) : %s' % CONFIG.enable_status_report_request)
     print(' Default encoding : %s' % CONFIG.default_encoding)
     print(' Multipart enabled : %s' % CONFIG.enable_multipart)
     print(' Truncate if multipart disabled : %s' % CONFIG.truncate_if_multipart_disabled)
@@ -1240,28 +1092,16 @@ def choose_connection():
 
 
 def cli_loop():
-    menu = (
-        "\n[CLI] Select option:\n"
-        " 1) Send OFR (A-Party, B-Party, SMS text)\n"
-        " 2) Show counters\n"
-        " 3) Reset counters\n"
-        " 4) List connections\n"
-        " 5) Show Result-Code reference\n"
-        " 6) Show SMS encoding / multipart info\n"
-        " 7) Quit\n> "
-    )
-
+    menu = ("\n[CLI] Select option:\n" " 1) Send OFR (A-Party, B-Party, SMS text)\n" " 2) Show counters\n" " 3) Reset counters\n" " 4) List connections\n" " 5) Show Result-Code reference\n" " 6) Show SMS encoding / multipart info\n" " 7) Quit\n> ")
     while True:
         try:
             choice = input(menu).strip()
         except (EOFError, KeyboardInterrupt):
             choice = '7'
-
         if choice == '1':
             conn = choose_connection()
             if conn is None:
                 continue
-
             try:
                 a = input('A-Party (TON.NPI.MSISDN, default %s): ' % CONFIG.default_a_party).strip() or CONFIG.default_a_party
                 b = input('B-Party (Destination TON.NPI.MSISDN, default %s): ' % CONFIG.default_b_party).strip() or CONFIG.default_b_party
@@ -1272,18 +1112,12 @@ def cli_loop():
                 vp_raw = input('Validity period minutes (default %s): ' % CONFIG.default_vp_rel_minutes).strip()
                 vp = int(vp_raw) if vp_raw else CONFIG.default_vp_rel_minutes
             except (EOFError, KeyboardInterrupt):
-                a = CONFIG.default_a_party
-                b = CONFIG.default_b_party
-                txt = CONFIG.default_text
-                enc = CONFIG.default_encoding
-                vp = CONFIG.default_vp_rel_minutes
-
+                a = CONFIG.default_a_party; b = CONFIG.default_b_party; txt = CONFIG.default_text; enc = CONFIG.default_encoding; vp = CONFIG.default_vp_rel_minutes
             try:
                 print('[CLI] Length summary: %s' % sms_length_summary(txt, enc))
                 ofr(dest_addr=b, source_addr=a, text=txt, conn=conn, encoding=enc, vp_rel_minutes=vp)
             except Exception as e:
                 print('[CLI] Error: %s' % e)
-
         elif choice == '2':
             show_counters()
         elif choice == '3':
